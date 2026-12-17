@@ -12,24 +12,28 @@ use error::Result;
 #[cfg(feature = "mock_salts")]
 use lazy_static::lazy_static;
 use rand::prelude::ThreadRng;
-use rand::RngCore;
+use rand::Rng;
 use serde_json::Value;
-use sha2::Digest;
 #[cfg(feature = "mock_salts")]
 use std::{collections::VecDeque, sync::Mutex};
 
 #[cfg(feature = "mock_salts")]
 lazy_static! {
     pub static ref SALTS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+    // Whether disclosure JSON is re-spaced to match sd-jwt-python's `json.dumps` separators
+    // (", " / ": ") before hashing. Needed so digests match a Python-generated reference;
+    // must be turned off for references (e.g. sd-jwt-js) that serialize compactly.
+    pub static ref MOCK_DISCLOSURE_PYTHON_SPACING: Mutex<bool> = Mutex::new(true);
+}
+
+#[cfg(feature = "mock_salts")]
+pub fn set_mock_disclosure_python_spacing(enabled: bool) {
+    *MOCK_DISCLOSURE_PYTHON_SPACING.lock().unwrap() = enabled;
 }
 
 #[doc(hidden)]
 pub fn base64_hash(data: &[u8]) -> String {
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(data);
-    let hash = hasher.finalize();
-
-    general_purpose::URL_SAFE_NO_PAD.encode(hash)
+    crate::digest::SDJWTDigestAlgorithm::default().base64_hash(data)
 }
 
 pub(crate) fn base64url_encode(data: &[u8]) -> String {
@@ -41,6 +45,23 @@ pub fn base64url_decode(b64data: &str) -> Result<Vec<u8>> {
     general_purpose::URL_SAFE_NO_PAD
         .decode(b64data)
         .map_err(|e| Error::DeserializationError(e.to_string()))
+}
+
+pub(crate) fn base64_standard_encode(data: &[u8]) -> String {
+    general_purpose::STANDARD.encode(data)
+}
+
+pub(crate) fn base64_standard_decode(b64data: &str) -> Result<Vec<u8>> {
+    general_purpose::STANDARD
+        .decode(b64data)
+        .map_err(|e| Error::DeserializationError(e.to_string()))
+}
+
+pub(crate) fn now_seconds() -> Result<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|e| Error::ConversionError(format!("timestamp: {}", e)))
 }
 
 pub(crate) fn generate_salt() -> String {
@@ -60,7 +81,22 @@ pub(crate) fn jwt_payload_decode(b64data: &str) -> Result<serde_json::Map<String
         &String::from_utf8(
             base64url_decode(b64data).map_err(|e| DeserializationError(e.to_string()))?,
         )
-            .map_err(|e| DeserializationError(e.to_string()))?,
+        .map_err(|e| DeserializationError(e.to_string()))?,
     )
-        .map_err(|e| DeserializationError(e.to_string()))
+    .map_err(|e| DeserializationError(e.to_string()))
+}
+
+/// A JWT NumericDate claim as `f64` (values may be fractional). `Ok(None)`
+/// if absent; `Err` if present but not a JSON number.
+pub(crate) fn numeric_date(
+    payload: &serde_json::Map<String, Value>,
+    claim: &str,
+) -> Result<Option<f64>> {
+    match payload.get(claim) {
+        None => Ok(None),
+        Some(value) => value
+            .as_f64()
+            .map(Some)
+            .ok_or_else(|| Error::InvalidInput(format!("`{}` is not a valid NumericDate", claim))),
+    }
 }

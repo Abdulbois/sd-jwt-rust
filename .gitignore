@@ -17,3 +17,12 @@ Cargo.lock
 # Ignore Mac DS_Store files
 .DS_Store
 **/.DS_Store
+
+# Local checkout path written by generate/setup_sd_jwt_python.sh
+.sd-jwt-py-path
+
+# Fixture tree path written by generate/setup_sd_jwt_js.sh
+.sd-jwt-js-path
+
+# npm dependencies for generate/js
+generate/js/node_modules/

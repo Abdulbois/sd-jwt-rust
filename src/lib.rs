@@ -3,15 +3,30 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::error::Error;
-use crate::utils::{base64_hash, base64url_decode, jwt_payload_decode};
+use crate::utils::{
+    base64_standard_decode, base64_standard_encode, base64url_decode, jwt_payload_decode,
+    now_seconds, numeric_date,
+};
 
 use error::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use strum::Display;
 use std::collections::HashMap;
-pub use {holder::SDJWTHolder, issuer::SDJWTIssuer, issuer::ClaimsForSelectiveDisclosureStrategy, verifier::SDJWTVerifier};
+use strum::Display;
+pub use {
+    crypto_provider::{
+        SDJWTKeyRequest, SDJWTKeyWithAlg, SDJWTSignatureRole, SDJWTSignatureVerifier,
+        SDJWTSignatureVerifierBuiltin, SDJWTSigner, SDJWTSignerBuiltin, SDJWTSignerHeader,
+    },
+    digest::SDJWTDigestAlgorithm,
+    holder::SDJWTHolder,
+    issuer::ClaimsForSelectiveDisclosureStrategy,
+    issuer::SDJWTIssuer,
+    verifier::SDJWTVerifier,
+};
 
+pub mod crypto_provider;
+pub mod digest;
 mod disclosure;
 pub mod error;
 pub mod holder;
@@ -20,9 +35,11 @@ pub mod utils;
 pub mod verifier;
 
 pub const DEFAULT_SIGNING_ALG: &str = "ES256";
+pub const ALLOWED_SIGNING_ALGS: &[&str] = &[DEFAULT_SIGNING_ALG];
 const SD_DIGESTS_KEY: &str = "_sd";
 const DIGEST_ALG_KEY: &str = "_sd_alg";
 pub const DEFAULT_DIGEST_ALG: &str = "sha-256";
+const CLOCK_SKEW_LEEWAY_SECONDS: u64 = 60;
 const SD_LIST_PREFIX: &str = "...";
 const _SD_JWT_TYP_HEADER: &str = "sd+jwt";
 const KB_JWT_TYP_HEADER: &str = "kb+jwt";
@@ -31,6 +48,7 @@ pub const COMBINED_SERIALIZATION_FORMAT_SEPARATOR: &str = "~";
 const JWT_SEPARATOR: &str = ".";
 const CNF_KEY: &str = "cnf";
 const JWK_KEY: &str = "jwk";
+const CRIT_KEY: &str = "crit";
 
 #[derive(Debug)]
 #[allow(dead_code)]
@@ -41,38 +59,407 @@ impl SDJWTHasSDClaimException {}
 /// SDJWTSerializationFormat is used to determine how an SD-JWT is serialized to String
 #[derive(Default, Clone, PartialEq, Debug, Display)]
 pub enum SDJWTSerializationFormat {
-    /// JSON-encoded representation
+    /// Flattened JWS JSON representation
     #[default]
-    JSON,
+    FlattenedJson,
+    /// General JWS JSON representation
+    GeneralJson,
     /// Base64-encoded representation
     Compact,
 }
 
+/// The JWS protected header, minted (`encode_jws`) and parsed
+/// (`parse_protected_header`) by the library — one type for both directions,
+/// used instead of `jsonwebtoken::Header` so `alg` can carry any JWS wire
+/// name a signer or verifier supports, not just `jsonwebtoken`'s closed enum.
+/// [Self::new] is the single chokepoint where `alg` values SD-JWT must never
+/// use (`none`, symmetric `HS*`) are rejected: fields are private and both
+/// paths construct through it, so neither a minted nor an accepted header can
+/// carry one. `x5c` stays in wire form (base64 strings); [Self::x5c_der]
+/// decodes it where [SDJWTKeyRequest] needs DER.
+#[derive(Serialize, Debug)]
+pub(crate) struct ProtectedHeader {
+    alg: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    typ: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    x5c: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    jwk: Option<Map<String, Value>>,
+}
+
+impl ProtectedHeader {
+    pub(crate) fn new(alg: String, typ: Option<String>) -> Result<Self> {
+        crate::crypto_provider::reject_unacceptable_alg(&alg)?;
+        Ok(Self {
+            alg,
+            typ,
+            kid: None,
+            x5c: None,
+            jwk: None,
+        })
+    }
+
+    /// The header an [SDJWTSigner] signs under, with the library's `typ`.
+    pub(crate) fn from_signer(signer: SDJWTSignerHeader, typ: Option<String>) -> Result<Self> {
+        let mut header = Self::new(signer.alg, typ)?;
+        header.kid = signer.kid;
+        header.x5c = signer.x5c.map(|certs| {
+            certs
+                .iter()
+                .map(|cert| base64_standard_encode(cert))
+                .collect()
+        });
+        header.jwk = signer
+            .jwk
+            .map(|jwk| match serde_json::to_value(jwk) {
+                Ok(Value::Object(jwk)) => Ok(jwk),
+                _ => Err(Error::DeserializationError(
+                    "Cannot serialize `jwk`".to_string(),
+                )),
+            })
+            .transpose()?;
+        Ok(header)
+    }
+
+    pub(crate) fn alg(&self) -> &str {
+        &self.alg
+    }
+
+    pub(crate) fn typ(&self) -> Option<&str> {
+        self.typ.as_deref()
+    }
+
+    pub(crate) fn kid(&self) -> Option<&str> {
+        self.kid.as_deref()
+    }
+
+    /// The `jwk` as a JSON string, as [SDJWTKeyRequest] carries it.
+    pub(crate) fn jwk_json(&self) -> Option<String> {
+        self.jwk
+            .as_ref()
+            .map(|jwk| Value::Object(jwk.clone()).to_string())
+    }
+
+    /// The `x5c` chain base64-decoded to DER, as [SDJWTKeyRequest] carries it.
+    pub(crate) fn x5c_der(&self) -> Result<Option<Vec<Vec<u8>>>> {
+        self.x5c
+            .as_ref()
+            .map(|certs| {
+                certs
+                    .iter()
+                    .map(|cert| {
+                        base64_standard_decode(cert).map_err(|e| {
+                            Error::DeserializationError(format!(
+                                "Invalid base64 in `x5c` certificate: {}",
+                                e
+                            ))
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()
+    }
+}
+
+/// Which of the Issuer signatures *present* in a JWS JSON serialized SD-JWT
+/// must verify for it to be accepted (RFC 7515 §5.2 leaves this to the
+/// application).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SDJWTSignaturePolicy {
+    /// Every signature present must verify.
+    #[default]
+    All,
+    /// At least one signature must verify.
+    Any,
+}
+
 #[derive(Default)]
 pub(crate) struct SDJWTCommon {
-    typ: Option<String>,
     serialization_format: SDJWTSerializationFormat,
     unverified_input_key_binding_jwt: Option<String>,
+    /// Compact form of the first Issuer signature — the one `sd_hash` binds to
+    /// (RFC 9901 §8.1).
     unverified_sd_jwt: Option<String>,
-    unverified_sd_jwt_json: Option<SDJWTJson>,
+    /// Every Issuer signature in input order; the first one's `disclosures`
+    /// and `kb_jwt` are moved out into `input_disclosures` and
+    /// `unverified_input_key_binding_jwt`.
+    signatures: Vec<SDJWTGeneralJsonSignature>,
     unverified_input_sd_jwt_payload: Option<Map<String, Value>>,
     hash_to_decoded_disclosure: HashMap<String, Value>,
     hash_to_disclosure: HashMap<String, String>,
     input_disclosures: Vec<String>,
-    sign_alg: Option<String>,
+    digest_algorithm: SDJWTDigestAlgorithm,
 }
 
 #[derive(Default, Serialize, Deserialize, Clone, Eq, PartialEq, Debug)]
-pub struct SDJWTJson {
+pub struct SDJWTFlattenedJson {
     protected: String,
     payload: String,
     signature: String,
-    pub disclosures: Vec<String>,
+    #[serde(default, skip_serializing_if = "SDJWTUnprotectedHeader::is_empty")]
+    pub header: SDJWTUnprotectedHeader,
+}
+
+#[derive(Default, Serialize, Deserialize, Clone, Eq, PartialEq, Debug)]
+pub struct SDJWTGeneralJson {
+    payload: String,
+    pub signatures: Vec<SDJWTGeneralJsonSignature>,
+}
+
+#[derive(Default, Serialize, Deserialize, Clone, Eq, PartialEq, Debug)]
+pub struct SDJWTGeneralJsonSignature {
+    protected: String,
+    signature: String,
+    /// Absent on the wire when empty (RFC 7515 §7.2.1).
+    #[serde(default, skip_serializing_if = "SDJWTUnprotectedHeader::is_empty")]
+    pub header: SDJWTUnprotectedHeader,
+}
+
+/// JWS unprotected header of an SD-JWT in JWS JSON Serialization
+/// (RFC 9901 §8.1). `disclosures` and `kb_jwt` are only allowed in the first
+/// signature's header (§8.3). `kid` is read for key selection when a peer
+/// puts it here; this library writes `kid` to the protected header instead.
+#[non_exhaustive]
+#[derive(Default, Serialize, Deserialize, Clone, Eq, PartialEq, Debug)]
+pub struct SDJWTUnprotectedHeader {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disclosures: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub kb_jwt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kid: Option<String>,
+}
+
+impl SDJWTUnprotectedHeader {
+    fn is_empty(&self) -> bool {
+        self.disclosures.is_none() && self.kb_jwt.is_none() && self.kid.is_none()
+    }
 }
 
 // Define the SDJWTCommon struct to hold common properties.
 impl SDJWTCommon {
+    fn parse_protected_header(jwt: &str) -> Result<ProtectedHeader> {
+        let header_b64 = jwt
+            .split(JWT_SEPARATOR)
+            .next()
+            .ok_or(Error::InvalidInput("Cannot extract JWT header".to_string()))?;
+        let decoded = base64url_decode(header_b64)?;
+        let header: Value = serde_json::from_slice(&decoded)
+            .map_err(|e| Error::DeserializationError(e.to_string()))?;
+        let alg = header
+            .get("alg")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                Error::InvalidInput("JWT header is missing the `alg` parameter".to_string())
+            })?
+            .to_owned();
+        // RFC 7515 §5.2 step 5: every `crit` extension must be understood, and
+        // this library implements none.
+        if header.get(CRIT_KEY).is_some() {
+            return Err(Error::InvalidInput(
+                "JWT header `crit` extensions are not supported".to_string(),
+            ));
+        }
+        let typ = header.get("typ").and_then(Value::as_str).map(str::to_owned);
+        // `ProtectedHeader::new` rejects an unacceptable `alg` — the same
+        // chokepoint the minting side passes through.
+        let mut protected = ProtectedHeader::new(alg, typ)?;
+        protected.kid = header.get("kid").and_then(Value::as_str).map(str::to_owned);
+        protected.x5c = header
+            .get("x5c")
+            .map(|certs| {
+                certs
+                    .as_array()
+                    .ok_or_else(|| Error::InvalidInput("`x5c` must be an array".to_string()))?
+                    .iter()
+                    .map(|cert| {
+                        cert.as_str().map(str::to_owned).ok_or_else(|| {
+                            Error::InvalidInput("`x5c` entries must be strings".to_string())
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        protected.jwk = match header.get("jwk") {
+            None => None,
+            Some(Value::Object(jwk)) => Some(jwk.clone()),
+            Some(_) => {
+                return Err(Error::InvalidInput(
+                    "`jwk` must be a JSON object".to_string(),
+                ))
+            }
+        };
+        Ok(protected)
+    }
+
+    /// The key request for one Issuer signature (`jwt` in compact form).
+    /// `unprotected_kid` is that signature's unprotected-header `kid`, used
+    /// when the protected header has none (both at once is rejected at parse).
+    fn build_key_request(
+        &self,
+        jwt: &str,
+        unprotected_kid: Option<&str>,
+    ) -> Result<SDJWTKeyRequest> {
+        let header = Self::parse_protected_header(jwt)?;
+        let iss = self
+            .unverified_input_sd_jwt_payload
+            .as_ref()
+            .ok_or(Error::InvalidState("Cannot reference payload".to_string()))?
+            .get("iss")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        Ok(SDJWTKeyRequest {
+            role: SDJWTSignatureRole::IssuerJwt,
+            iss,
+            kid: header.kid().or(unprotected_kid).map(str::to_owned),
+            alg: header.alg().to_owned(),
+            x5c: header.x5c_der()?,
+            jwk: header.jwk_json(),
+        })
+    }
+
+    /// Verify a compact JWS with `signature_verifier` and return its decoded
+    /// payload claims. Shared by Issuer-JWT and Key Binding JWT verification so
+    /// the signing-input reconstruction stays identical for both. Enforces the
+    /// verifier's algorithm allowlist (RFC 8725 §3.1) before invoking
+    /// `verify`, so the (attacker-controlled) header `alg` can never select
+    /// the verification algorithm regardless of the verifier implementation.
+    fn verify_compact_jws(
+        jwt: &str,
+        request: &SDJWTKeyRequest,
+        signature_verifier: &dyn SDJWTSignatureVerifier,
+    ) -> Result<Map<String, Value>> {
+        let allowed = signature_verifier.allowed_algs(request.role)?;
+        if !allowed.iter().any(|alg| alg == &request.alg) {
+            return Err(Error::InvalidInput(format!(
+                "JWT `alg` \"{}\" is not an allowed verification algorithm for the {}",
+                request.alg,
+                match request.role {
+                    SDJWTSignatureRole::IssuerJwt => "Issuer-signed JWT",
+                    SDJWTSignatureRole::KeyBindingJwt => "Key Binding JWT",
+                },
+            )));
+        }
+        let (protected, payload, signature) = Self::split_jwt(jwt)?;
+        let message = format!("{protected}.{payload}");
+        let signature = base64url_decode(&signature)?;
+        signature_verifier.verify(message.as_bytes(), &signature, request)?;
+        jwt_payload_decode(&payload)
+    }
+
+    /// Process the Issuer-signed JWT and return its payload claims.
+    ///
+    /// Every signature's protected header is first checked — `alg` rejection
+    /// (via `build_key_request`) and decoding — before any signature-verifier
+    /// call; such failures reject the input under every
+    /// `signature_policy`. Only the cryptographic checks are subject to the
+    /// policy. They are gated on a signature verifier, so a Holder may opt out of
+    /// signature verification with `None` while the library still rejects a
+    /// malformed or expired Issuer JWT.
+    fn process_issuer_jwt(
+        &self,
+        signature_verifier: Option<&dyn SDJWTSignatureVerifier>,
+        signature_policy: SDJWTSignaturePolicy,
+    ) -> Result<Map<String, Value>> {
+        let sd_jwt = self
+            .unverified_sd_jwt
+            .as_ref()
+            .ok_or(Error::InvalidState("Cannot reference jwt".to_string()))?;
+        let (_, payload, _) = Self::split_jwt(sd_jwt)?;
+        let signatures = self
+            .signatures
+            .iter()
+            .map(|signature| {
+                let jwt = format!("{}.{payload}.{}", signature.protected, signature.signature);
+                let request = self.build_key_request(&jwt, signature.header.kid.as_deref())?;
+                Ok((jwt, request))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(signature_verifier) = signature_verifier {
+            Self::verify_issuer_signatures(&signatures, signature_verifier, signature_policy)?;
+        }
+        let claims = jwt_payload_decode(&payload)?;
+        // A present `aud` in the Issuer-signed JWT is deliberately not checked
+        // here: `expected_aud` applies to the Key Binding JWT.
+        Self::check_validity_period(&claims)?;
+        Ok(claims)
+    }
+
+    /// Verify the Issuer signatures under `signature_policy`.
+    /// [SDJWTSignaturePolicy::All] - the first failure is returned unchanged;
+    /// [SDJWTSignaturePolicy::Any] the first success accepts — later
+    /// signatures are not offered to `signature_verifier` — and if none
+    /// verifies, a single signature's error is returned unchanged while
+    /// several are combined into one [Error::InvalidInput].
+    fn verify_issuer_signatures(
+        signatures: &[(String, SDJWTKeyRequest)],
+        signature_verifier: &dyn SDJWTSignatureVerifier,
+        signature_policy: SDJWTSignaturePolicy,
+    ) -> Result<()> {
+        let mut failures = Vec::new();
+        for (index, (jwt, request)) in signatures.iter().enumerate() {
+            match Self::verify_compact_jws(jwt, request, signature_verifier) {
+                Ok(_) if signature_policy == SDJWTSignaturePolicy::Any => return Ok(()),
+                Ok(_) => {}
+                Err(err) if signature_policy == SDJWTSignaturePolicy::All => return Err(err),
+                Err(err) => failures.push((index, &request.kid, err)),
+            }
+        }
+        if failures.is_empty() {
+            return Ok(());
+        }
+        if failures.len() == 1 {
+            return Err(failures.remove(0).2);
+        }
+        let reasons: Vec<String> = failures
+            .iter()
+            .map(|(index, kid, err)| format!("signature {index} (kid {kid:?}): {err}"))
+            .collect();
+        Err(Error::InvalidInput(format!(
+            "No Issuer signature verified: {}",
+            reasons.join("; ")
+        )))
+    }
+
+    fn check_validity_period(payload: &Map<String, Value>) -> Result<()> {
+        // `exp`/`nbf` are optional and checked only when present. NumericDate
+        // may be fractional, so parse as f64; a present-but-non-numeric value
+        // fails closed instead of being skipped.
+        let now = now_seconds()?;
+        if let Some(exp) = numeric_date(payload, "exp")? {
+            if exp < now.saturating_sub(CLOCK_SKEW_LEEWAY_SECONDS) as f64 {
+                return Err(Error::InvalidInput(
+                    "JWT is expired (`exp` is in the past)".to_string(),
+                ));
+            }
+        }
+        if let Some(nbf) = numeric_date(payload, "nbf")? {
+            if nbf > now.saturating_add(CLOCK_SKEW_LEEWAY_SECONDS) as f64 {
+                return Err(Error::InvalidInput(
+                    "JWT is not yet valid (`nbf` is in the future)".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn set_digest_algorithm(&mut self, payload: &Map<String, Value>) -> Result<()> {
+        self.digest_algorithm = match payload.get(DIGEST_ALG_KEY) {
+            None => SDJWTDigestAlgorithm::default(),
+            Some(Value::String(name)) => SDJWTDigestAlgorithm::from_name(name)?,
+            Some(_) => {
+                return Err(Error::InvalidInput(
+                    "`_sd_alg` must be a string".to_string(),
+                ))
+            }
+        };
+        Ok(())
+    }
+
     fn create_hash_mappings(&mut self) -> Result<()> {
         self.hash_to_decoded_disclosure = HashMap::new();
         self.hash_to_disclosure = HashMap::new();
@@ -92,7 +479,7 @@ impl SDJWTCommon {
                     ))
                 })?;
 
-            let hash = base64_hash(disclosure.as_bytes());
+            let hash = self.digest_algorithm.base64_hash(disclosure.as_bytes());
             if self.hash_to_decoded_disclosure.contains_key(&hash) {
                 return Err(Error::DuplicateDigestError(hash));
             }
@@ -109,10 +496,10 @@ impl SDJWTCommon {
         match the_object {
             Value::Object(obj) => {
                 for (key, value) in obj.iter() {
-                    if key == SD_DIGESTS_KEY {
+                    if key == SD_DIGESTS_KEY || key == SD_LIST_PREFIX {
                         return Err(Error::DataFieldMismatch(format!(
                             "Claim object cannot have `{}` field",
-                            SD_DIGESTS_KEY
+                            key
                         )));
                     } else {
                         Self::check_for_sd_claim(value)?;
@@ -134,33 +521,25 @@ impl SDJWTCommon {
         let parts: Vec<&str> = sd_jwt_with_disclosures
             .split(COMBINED_SERIALIZATION_FORMAT_SEPARATOR)
             .collect();
-        if parts.len() < 2 { // minimal number of SD-JWT parts according to the standard
+        if parts.len() < 2 {
+            // minimal number of SD-JWT parts according to the standard
             return Err(Error::InvalidInput(format!(
                 "Invalid SD-JWT length: {}",
                 parts.len()
             )));
         }
-        let idx = parts.len();
         let mut parts = parts.into_iter();
         let sd_jwt = parts.next().ok_or(Error::IndexOutOfBounds {
             idx: 0,
             length: parts.len(),
             msg: format!("Invalid SD-JWT: {}", sd_jwt_with_disclosures),
         })?;
-        self.sign_alg = Self::decode_header_and_get_sign_algorithm(sd_jwt);
-        self.unverified_input_key_binding_jwt = Some(
-            parts
-                .next_back()
-                .ok_or(Error::IndexOutOfBounds {
-                    idx: idx - 1,
-                    length: idx,
-                    msg: format!(
-                        "Invalid SD-JWT. Key binding not found: {}",
-                        sd_jwt_with_disclosures
-                    ),
-                })?
-                .to_owned(),
-        );
+        let trailing = parts.next_back().unwrap_or("");
+        self.unverified_input_key_binding_jwt = if trailing.is_empty() {
+            None
+        } else {
+            Some(trailing.to_owned())
+        };
         self.input_disclosures = parts.map(str::to_owned).collect();
         self.unverified_sd_jwt = Some(sd_jwt.to_owned());
 
@@ -175,83 +554,283 @@ impl SDJWTCommon {
             ),
         })?;
         self.unverified_input_sd_jwt_payload = Some(jwt_payload_decode(jwt_body)?);
+        let (protected, _, signature) =
+            Self::split_jwt(self.unverified_sd_jwt.as_deref().unwrap_or(""))?;
+        self.signatures = vec![SDJWTGeneralJsonSignature {
+            protected,
+            signature,
+            header: SDJWTUnprotectedHeader::default(),
+        }];
         Ok(())
     }
 
-    fn parse_json_sd_jwt(&mut self, sd_jwt_with_disclosures: String) -> Result<()> {
-        let parsed_sd_jwt_json: SDJWTJson = serde_json::from_str(&sd_jwt_with_disclosures)
+    fn parse_flattened_json_sd_jwt(&mut self, sd_jwt_with_disclosures: String) -> Result<()> {
+        // RFC 7515 §7.2.2: Flattened is processed identically to General, so
+        // the object itself is the single `signatures[]` entry.
+        let mut parsed = Self::parse_json_object(&sd_jwt_with_disclosures)?;
+        let payload = Self::take_json_payload(&mut parsed)?;
+        self.parse_json_signatures(payload, vec![Value::Object(parsed)])
+    }
+
+    fn parse_general_json_sd_jwt(&mut self, sd_jwt_with_disclosures: String) -> Result<()> {
+        let mut parsed = Self::parse_json_object(&sd_jwt_with_disclosures)?;
+        let payload = Self::take_json_payload(&mut parsed)?;
+        let Some(Value::Array(signatures)) = parsed.remove("signatures") else {
+            return Err(Error::DeserializationError(
+                "General JSON SD-JWT must contain a `signatures` array".to_string(),
+            ));
+        };
+        self.parse_json_signatures(payload, signatures)
+    }
+
+    fn parse_json_object(sd_jwt_with_disclosures: &str) -> Result<Map<String, Value>> {
+        serde_json::from_str(sd_jwt_with_disclosures)
+            .map_err(|e| Error::DeserializationError(e.to_string()))
+    }
+
+    fn take_json_payload(parsed: &mut Map<String, Value>) -> Result<String> {
+        match parsed.remove("payload") {
+            Some(Value::String(payload)) => Ok(payload),
+            _ => Err(Error::DeserializationError(
+                "JWS JSON SD-JWT must contain a string `payload`".to_string(),
+            )),
+        }
+    }
+
+    /// Shared tail of the JWS JSON parsers: `signatures` holds the raw
+    /// `signatures[]` entries (one for Flattened). The header checks run on the
+    /// raw JSON because the typed structs drop unknown members and read a
+    /// `null` member as absent.
+    fn parse_json_signatures(&mut self, payload: String, signatures: Vec<Value>) -> Result<()> {
+        if signatures.is_empty() {
+            return Err(Error::InvalidInput(
+                "General JSON SD-JWT must contain at least one signature".to_string(),
+            ));
+        }
+        let mut signatures = signatures
+            .into_iter()
+            .enumerate()
+            .map(|(index, signature)| {
+                Self::check_signature_headers(index, &signature)?;
+                serde_json::from_value::<SDJWTGeneralJsonSignature>(signature)
+                    .map_err(|e| Error::DeserializationError(e.to_string()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // RFC 9901 §8.3: the Disclosures and the optional KB-JWT live in the
+        // first signature's unprotected header.
+        let first = &mut signatures[0];
+        self.input_disclosures = first.header.disclosures.take().unwrap_or_default();
+        self.unverified_input_key_binding_jwt = first.header.kb_jwt.take();
+        self.unverified_sd_jwt = Some(format!("{}.{payload}.{}", first.protected, first.signature));
+        self.unverified_input_sd_jwt_payload = Some(jwt_payload_decode(&payload)?);
+        self.signatures = signatures;
+        Ok(())
+    }
+
+    /// Header checks on one raw `signatures[]` entry (`index` 0 is the first):
+    /// protected and unprotected Header Parameter names are disjoint
+    /// (RFC 7515 §7.2.1, §5.2 step 4), `crit` is not used, and only the first
+    /// unprotected header may carry `disclosures` / `kb_jwt` (RFC 9901 §8.3).
+    fn check_signature_headers(index: usize, signature: &Value) -> Result<()> {
+        let empty = Map::new();
+        let unprotected = match signature.get("header") {
+            None => &empty,
+            Some(Value::Object(header)) => header,
+            Some(_) => {
+                return Err(Error::DeserializationError(format!(
+                    "Unprotected `header` of signature {index} must be a JSON object"
+                )))
+            }
+        };
+        let protected = signature
+            .get("protected")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                Error::DeserializationError(format!(
+                    "Signature {index} must contain a string `protected` header"
+                ))
+            })?;
+        let protected: Value = serde_json::from_slice(&base64url_decode(protected)?)
             .map_err(|e| Error::DeserializationError(e.to_string()))?;
-        self.unverified_sd_jwt_json = Some(parsed_sd_jwt_json.clone());
-        self.unverified_input_key_binding_jwt = parsed_sd_jwt_json.kb_jwt;
-        self.input_disclosures = parsed_sd_jwt_json.disclosures;
-        self.unverified_input_sd_jwt_payload =
-            Some(jwt_payload_decode(&parsed_sd_jwt_json.payload)?);
-        let sd_jwt = format!(
-            "{}.{}.{}",
-            parsed_sd_jwt_json.protected,
-            parsed_sd_jwt_json.payload,
-            parsed_sd_jwt_json.signature
-        );    
-        self.unverified_sd_jwt = Some(sd_jwt.clone());
-        self.sign_alg = Self::decode_header_and_get_sign_algorithm(&sd_jwt);    
+        // A non-object protected header is rejected by `parse_protected_header`.
+        let protected = protected.as_object().cloned().unwrap_or_default();
+        if let Some(name) = unprotected
+            .keys()
+            .find(|name| protected.contains_key(*name))
+        {
+            return Err(Error::InvalidInput(format!(
+                "Header Parameter {name:?} of signature {index} is present in both the protected and the unprotected header"
+            )));
+        }
+        if unprotected.contains_key(CRIT_KEY) {
+            return Err(Error::InvalidInput(format!(
+                "Unprotected header of signature {index} must not contain `crit`"
+            )));
+        }
+        if index > 0 {
+            if let Some(name) = ["disclosures", "kb_jwt"]
+                .into_iter()
+                .find(|name| unprotected.contains_key(*name))
+            {
+                return Err(Error::InvalidInput(format!(
+                    "`{name}` must only be present in the first signature's unprotected header, found in signature {index}"
+                )));
+            }
+        }
         Ok(())
     }
 
     fn parse_sd_jwt(&mut self, sd_jwt_with_disclosures: String) -> Result<()> {
         match self.serialization_format {
-            SDJWTSerializationFormat::Compact => {
-                self.parse_compact_sd_jwt(sd_jwt_with_disclosures)
+            SDJWTSerializationFormat::Compact => self.parse_compact_sd_jwt(sd_jwt_with_disclosures),
+            SDJWTSerializationFormat::FlattenedJson => {
+                self.parse_flattened_json_sd_jwt(sd_jwt_with_disclosures)
             }
-            SDJWTSerializationFormat::JSON => {
-                self.parse_json_sd_jwt(sd_jwt_with_disclosures)
+            SDJWTSerializationFormat::GeneralJson => {
+                self.parse_general_json_sd_jwt(sd_jwt_with_disclosures)
             }
         }
     }
-    /// Decodes a header jwt string and extracts the "alg" field from the JSON object.
-    /// # Arguments
-    /// * `sd_jwt` - jwt format string.
-    /// # Returns
-    /// * `Option<String>` - The result containing the algorithm String e.g ES256 or on failure None.
-    fn decode_header_and_get_sign_algorithm(sd_jwt: &str) -> Option<String> {
-        let parts: Vec<&str> = sd_jwt.split('.').collect();
-        if parts.len() < 2 {
-            return None;
-        }
-        let jwt_header = parts[0];
-        let decoded = base64url_decode(jwt_header).ok()?;
-        let decoded_str = std::str::from_utf8(&decoded).ok()?;
-        let json_sign_alg: Value = serde_json::from_str(decoded_str).ok()?;
-        let sign_alg = json_sign_alg.get("alg")
-            .and_then(Value::as_str)
-            .map(String::from);
-        sign_alg
+    /// Splits a signed JWT (`protected.payload.signature`) into its three parts.
+    fn split_jwt(jwt: &str) -> Result<(String, String, String)> {
+        let parts: Vec<&str> = jwt.split('.').collect();
+        let [protected, payload, signature] = parts.as_slice() else {
+            return Err(Error::InvalidState(format!(
+                "Invalid signed JWT, expected three parts: {jwt}"
+            )));
+        };
+        Ok((
+            protected.to_string(),
+            payload.to_string(),
+            signature.to_string(),
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::{utils, SDJWTCommon};
-
+    use serde_json::json;
 
     #[test]
-    fn test_parse_compact_sd_jwt(){
+    fn test_parse_compact_sd_jwt() {
         let mut sdjwt = SDJWTCommon::default();
         let encoded_empty_object = utils::base64url_encode("{}".as_bytes());
-        sdjwt.parse_compact_sd_jwt(format!("jwt1.{encoded_empty_object}.jwt3~disc1~disc2~kbjwt")).unwrap();
-        assert_eq!(sdjwt.unverified_sd_jwt.unwrap(), format!("jwt1.{encoded_empty_object}.jwt3"));
-        assert_eq!(sdjwt.unverified_input_key_binding_jwt.unwrap(), "kbjwt");
-        assert_eq!(sdjwt.input_disclosures, vec!["disc1".to_string(), "disc2".to_string()]);
+        sdjwt
+            .parse_compact_sd_jwt(format!(
+                "jwt1.{encoded_empty_object}.jwt3~disc1~disc2~kbjwt"
+            ))
+            .unwrap();
+        assert_eq!(
+            sdjwt.unverified_sd_jwt.unwrap(),
+            format!("jwt1.{encoded_empty_object}.jwt3")
+        );
+        assert_eq!(
+            sdjwt.unverified_input_key_binding_jwt.as_deref(),
+            Some("kbjwt")
+        );
+        assert_eq!(
+            sdjwt.input_disclosures,
+            vec!["disc1".to_string(), "disc2".to_string()]
+        );
+
+        let mut sdjwt = SDJWTCommon::default();
+        sdjwt
+            .parse_compact_sd_jwt(format!("jwt1.{encoded_empty_object}.jwt3~disc1~disc2~"))
+            .unwrap();
+        assert!(sdjwt.unverified_input_key_binding_jwt.is_none());
+        assert_eq!(
+            sdjwt.input_disclosures,
+            vec!["disc1".to_string(), "disc2".to_string()]
+        );
     }
 
     #[test]
-    fn test_parse_json_sd_jwt() {
+    fn test_parse_flattened_json_sd_jwt() {
         let mut sdjwt = SDJWTCommon::default();
         let encoded_empty_object = utils::base64url_encode("{}".as_bytes());
-        sdjwt.parse_json_sd_jwt(format!(
-            "{{\"protected\":\"jwt1\",\"payload\":\"{encoded_empty_object}\",\"signature\":\"jwt3\",\"disclosures\":[\"disc1\",\"disc2\"],\"kb_jwt\":\"kbjwt\"}}"
+        let protected = utils::base64url_encode(br#"{"alg":"ES256"}"#);
+        sdjwt.parse_flattened_json_sd_jwt(format!(
+            r#"{{"protected":"{protected}","payload":"{encoded_empty_object}","signature":"jwt3","header":{{"disclosures":["disc1","disc2"],"kb_jwt":"kbjwt"}}}}"#
         )).unwrap();
-        assert_eq!(sdjwt.unverified_sd_jwt.unwrap(), format!("jwt1.{encoded_empty_object}.jwt3"));
+        assert_eq!(
+            sdjwt.unverified_sd_jwt.unwrap(),
+            format!("{protected}.{encoded_empty_object}.jwt3")
+        );
         assert_eq!(sdjwt.unverified_input_key_binding_jwt.unwrap(), "kbjwt");
-        assert_eq!(sdjwt.input_disclosures, vec!["disc1".to_string(), "disc2".to_string()]);
+        assert_eq!(
+            sdjwt.input_disclosures,
+            vec!["disc1".to_string(), "disc2".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_parse_general_json_rejects_empty_signatures() {
+        // `signatures` is a Vec, so serde accepts `[]`; the parser must reject a
+        // signature-less input explicitly rather than panic on `signatures[0]`.
+        let mut sdjwt = SDJWTCommon::default();
+        let err = sdjwt
+            .parse_general_json_sd_jwt(r#"{"payload":"e30","signatures":[]}"#.to_string())
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("at least one signature"),
+            "empty `signatures` array should be rejected: {err}"
+        );
+    }
+
+    #[test]
+    fn check_validity_period_rejects_expired_fractional_exp() {
+        // A fractional NumericDate in the past must be rejected, not skipped.
+        let payload = json!({ "exp": 1000.5 }).as_object().unwrap().clone();
+        let err = SDJWTCommon::check_validity_period(&payload).unwrap_err();
+        assert!(format!("{err}").contains("expired"), "got: {err}");
+    }
+
+    #[test]
+    fn check_validity_period_rejects_non_numeric_exp() {
+        // A present-but-non-numeric `exp` fails closed instead of being ignored.
+        let payload = json!({ "exp": "1883000000" }).as_object().unwrap().clone();
+        let err = SDJWTCommon::check_validity_period(&payload).unwrap_err();
+        assert!(format!("{err}").contains("NumericDate"), "got: {err}");
+    }
+
+    #[test]
+    fn check_validity_period_rejects_future_fractional_nbf() {
+        let payload = json!({ "nbf": 9999999999.0_f64 })
+            .as_object()
+            .unwrap()
+            .clone();
+        let err = SDJWTCommon::check_validity_period(&payload).unwrap_err();
+        assert!(format!("{err}").contains("not yet valid"), "got: {err}");
+    }
+
+    #[test]
+    fn check_validity_period_accepts_absent_and_valid() {
+        assert!(
+            SDJWTCommon::check_validity_period(&json!({}).as_object().unwrap().clone()).is_ok()
+        );
+        let payload = json!({ "exp": 9999999999_u64, "nbf": 1_u64 })
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(SDJWTCommon::check_validity_period(&payload).is_ok());
+    }
+
+    #[test]
+    fn test_disallow_reserved_words_as_claim_names() {
+        for (claims, reserved) in [
+            (json!({ "_sd": "x" }), "_sd"),
+            (json!({ "...": "x" }), "..."),
+        ] {
+            let err = SDJWTCommon::check_for_sd_claim(&claims).unwrap_err();
+            assert!(
+                format!("{err}").contains("cannot have"),
+                "reserved word `{reserved}` was allowed as a claim name: {err}"
+            );
+        }
+        assert!(
+            SDJWTCommon::check_for_sd_claim(&json!({ "address": { "street": "x" } })).is_ok(),
+            "a claim object without reserved words was rejected"
+        );
     }
 }

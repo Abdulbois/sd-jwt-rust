@@ -12,17 +12,44 @@ use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{DecodingKey, EncodingKey};
 use rstest::{fixture, rstest};
 use sd_jwt_rs::issuer::ClaimsForSelectiveDisclosureStrategy;
-use sd_jwt_rs::{SDJWTHolder, SDJWTIssuer, SDJWTJson, SDJWTVerifier, SDJWTSerializationFormat};
-use sd_jwt_rs::{COMBINED_SERIALIZATION_FORMAT_SEPARATOR, DEFAULT_SIGNING_ALG};
+use sd_jwt_rs::{
+    SDJWTFlattenedJson, SDJWTGeneralJson, SDJWTHolder, SDJWTIssuer, SDJWTKeyWithAlg,
+    SDJWTSerializationFormat, SDJWTSignatureVerifier, SDJWTSignatureVerifierBuiltin, SDJWTSigner,
+    SDJWTSignerBuiltin, SDJWTVerifier,
+};
+use sd_jwt_rs::{
+    ALLOWED_SIGNING_ALGS, COMBINED_SERIALIZATION_FORMAT_SEPARATOR, DEFAULT_SIGNING_ALG,
+};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 
 mod utils;
 
+fn issuer_public_key() -> SDJWTKeyWithAlg<DecodingKey> {
+    SDJWTKeyWithAlg::new(
+        DecodingKey::from_ec_pem(ISSUER_PUBLIC_KEY.as_bytes()).unwrap(),
+        DEFAULT_SIGNING_ALG,
+    )
+}
+
+fn signer(key: SDJWTKeyWithAlg<EncodingKey>) -> Box<dyn SDJWTSigner> {
+    Box::new(SDJWTSignerBuiltin::new(key).unwrap())
+}
+
+fn signature_verifier() -> Box<dyn SDJWTSignatureVerifier> {
+    Box::new(
+        SDJWTSignatureVerifierBuiltin::new(ALLOWED_SIGNING_ALGS, Some(ALLOWED_SIGNING_ALGS))
+            .with_issuer_verifying_key(issuer_public_key())
+            .unwrap(),
+    )
+}
+
 #[fixture]
-fn issuer_key() -> EncodingKey {
-    let private_issuer_bytes = ISSUER_KEY.as_bytes();
-    EncodingKey::from_ec_pem(private_issuer_bytes).unwrap()
+fn issuer_key() -> SDJWTKeyWithAlg<EncodingKey> {
+    SDJWTKeyWithAlg::new(
+        EncodingKey::from_ec_pem(ISSUER_KEY.as_bytes()).unwrap(),
+        DEFAULT_SIGNING_ALG,
+    )
 }
 
 fn holder_jwk() -> Option<Jwk> {
@@ -31,10 +58,11 @@ fn holder_jwk() -> Option<Jwk> {
 }
 
 #[allow(unused)]
-fn holder_key() -> Option<EncodingKey> {
-    let private_issuer_bytes = HOLDER_KEY.as_bytes();
-    let key = EncodingKey::from_ec_pem(private_issuer_bytes).unwrap();
-    Some(key)
+fn holder_key() -> Option<SDJWTKeyWithAlg<EncodingKey>> {
+    Some(SDJWTKeyWithAlg::new(
+        EncodingKey::from_ec_pem(HOLDER_KEY.as_bytes()).unwrap(),
+        DEFAULT_SIGNING_ALG,
+    ))
 }
 
 fn _address_claims() -> serde_json::Value {
@@ -129,7 +157,9 @@ fn address_only_structured_one_open<'a>() -> (
 
     (
         value,
-        ClaimsForSelectiveDisclosureStrategy::Custom(ADDRESS_ONLY_STRUCTURED_ONE_OPEN_JSONPATH.to_vec()),
+        ClaimsForSelectiveDisclosureStrategy::Custom(
+            ADDRESS_ONLY_STRUCTURED_ONE_OPEN_JSONPATH.to_vec(),
+        ),
         claims_to_disclose,
         number_of_revealed_sds,
     )
@@ -269,7 +299,7 @@ fn w3c_vc<'a>() -> (
 fn presentation_metadata() -> (
     Option<String>,
     Option<String>,
-    Option<EncodingKey>,
+    Option<SDJWTKeyWithAlg<EncodingKey>>,
     Option<Jwk>,
 ) {
     (
@@ -290,7 +320,7 @@ fn presentation_metadata() -> (
 #[case(complex_eidas())]
 #[case(w3c_vc())]
 fn demo_positive_cases(
-    issuer_key: EncodingKey,
+    issuer_key: SDJWTKeyWithAlg<EncodingKey>,
     #[case] data: (
         serde_json::Value,
         ClaimsForSelectiveDisclosureStrategy,
@@ -300,88 +330,119 @@ fn demo_positive_cases(
     #[values((None, None, None, None), presentation_metadata())] presentation_metadata: (
         Option<String>,
         Option<String>,
-        Option<EncodingKey>,
+        Option<SDJWTKeyWithAlg<EncodingKey>>,
         Option<Jwk>,
     ),
-    #[values(SDJWTSerializationFormat::Compact, SDJWTSerializationFormat::JSON)] format: SDJWTSerializationFormat,
-    #[values(None, Some(DEFAULT_SIGNING_ALG.to_owned()))] sign_algo: Option<String>,
+    #[values(
+        SDJWTSerializationFormat::Compact,
+        SDJWTSerializationFormat::FlattenedJson,
+        SDJWTSerializationFormat::GeneralJson
+    )]
+    format: SDJWTSerializationFormat,
     #[values(true, false)] add_decoy: bool,
 ) {
     let (user_claims, strategy, holder_disclosed_claims, number_of_revealed_sds) = data;
     let (nonce, aud, holder_key, holder_jwk) = presentation_metadata;
     // Issuer issues SD-JWT
-    let sd_jwt = SDJWTIssuer::new(issuer_key, sign_algo.clone()).issue_sd_jwt(
-        user_claims.clone(),
-        strategy,
-        holder_jwk.clone(),
-        add_decoy,
-        format.clone(),
-    )
-        .unwrap();
-    let issued = sd_jwt.clone();
-    // Holder creates presentation
-    let mut holder = SDJWTHolder::new(sd_jwt.clone(), format.clone()).unwrap();
-    let presentation = holder
-        .create_presentation(
-            holder_disclosed_claims,
-            nonce.clone(),
-            aud.clone(),
-            holder_key,
-            sign_algo,
+    let sd_jwt = SDJWTIssuer::new(signer(issuer_key))
+        .issue_sd_jwt(
+            user_claims.clone(),
+            strategy,
+            holder_jwk.clone(),
+            add_decoy,
+            format.clone(),
         )
         .unwrap();
+    let issued = sd_jwt.clone();
+    let mut holder = SDJWTHolder::new(
+        signature_verifier(),
+        holder_key.map(signer),
+        sd_jwt.clone(),
+        format.clone(),
+    )
+    .unwrap();
+    // Holder creates presentation.
+    let presentation = holder
+        .create_presentation(holder_disclosed_claims, nonce.clone(), aud.clone())
+        .unwrap();
 
-    if format == SDJWTSerializationFormat::Compact {
-        let mut issued_parts: HashSet<&str> = issued
-            .split(COMBINED_SERIALIZATION_FORMAT_SEPARATOR)
-            .collect();
-        issued_parts.remove("");
+    match format {
+        SDJWTSerializationFormat::Compact => {
+            let mut issued_parts: HashSet<&str> = issued
+                .split(COMBINED_SERIALIZATION_FORMAT_SEPARATOR)
+                .collect();
+            issued_parts.remove("");
 
-        let mut revealed_parts: HashSet<&str> = presentation
-            .split(COMBINED_SERIALIZATION_FORMAT_SEPARATOR)
-            .collect();
-        revealed_parts.remove("");
+            let mut revealed_parts: HashSet<&str> = presentation
+                .split(COMBINED_SERIALIZATION_FORMAT_SEPARATOR)
+                .collect();
+            revealed_parts.remove("");
 
-        let intersected_parts: HashSet<_> = issued_parts.intersection(&revealed_parts).collect();
-        // Compare that number of disclosed parts are equal
-        let mut revealed_parts_number = revealed_parts.len();
-        if holder_jwk.is_some() {
-            // Remove KB
-            revealed_parts_number -= 1;
+            let intersected_parts: HashSet<_> =
+                issued_parts.intersection(&revealed_parts).collect();
+            // Compare that number of disclosed parts are equal
+            let mut revealed_parts_number = revealed_parts.len();
+            if holder_jwk.is_some() {
+                // Remove KB
+                revealed_parts_number -= 1;
+            }
+            assert_eq!(intersected_parts.len(), revealed_parts_number);
+            // here `+1` means adding issued jwt part also
+            assert_eq!(number_of_revealed_sds + 1, revealed_parts_number);
         }
-        assert_eq!(intersected_parts.len(), revealed_parts_number);
-        // here `+1` means adding issued jwt part also
-        assert_eq!(number_of_revealed_sds + 1, revealed_parts_number);
-    } else {
-        let mut issued: SDJWTJson = serde_json::from_str(&issued).unwrap();
-        let mut revealed: SDJWTJson = serde_json::from_str(&presentation).unwrap();
-        let disclosures: Vec<String> = revealed
-            .disclosures
-            .clone()
-            .into_iter()
-            .filter(|d| issued.disclosures.contains(d))
-            .collect();
-        assert_eq!(number_of_revealed_sds, disclosures.len());
+        SDJWTSerializationFormat::GeneralJson => {
+            let mut issued: SDJWTGeneralJson = serde_json::from_str(&issued).unwrap();
+            let mut revealed: SDJWTGeneralJson = serde_json::from_str(&presentation).unwrap();
+            let issued_disclosures = issued.signatures[0].header.disclosures.clone().unwrap();
+            let disclosures: Vec<String> = revealed.signatures[0]
+                .header
+                .disclosures
+                .clone()
+                .unwrap()
+                .into_iter()
+                .filter(|d| issued_disclosures.contains(d))
+                .collect();
+            assert_eq!(number_of_revealed_sds, disclosures.len());
 
-        if holder_jwk.is_some() {
-            assert!(revealed.kb_jwt.is_some());
+            if holder_jwk.is_some() {
+                assert!(revealed.signatures[0].header.kb_jwt.is_some());
+            }
+
+            issued.signatures[0].header.disclosures = Some(disclosures);
+            revealed.signatures[0].header.kb_jwt = None;
+            assert_eq!(revealed, issued);
         }
+        SDJWTSerializationFormat::FlattenedJson => {
+            let mut issued: SDJWTFlattenedJson = serde_json::from_str(&issued).unwrap();
+            let mut revealed: SDJWTFlattenedJson = serde_json::from_str(&presentation).unwrap();
+            let issued_disclosures = issued.header.disclosures.clone().unwrap();
+            let disclosures: Vec<String> = revealed
+                .header
+                .disclosures
+                .clone()
+                .unwrap()
+                .into_iter()
+                .filter(|d| issued_disclosures.contains(d))
+                .collect();
+            assert_eq!(number_of_revealed_sds, disclosures.len());
 
-        issued.disclosures = disclosures;
-        revealed.kb_jwt = None;
-        assert_eq!(revealed, issued);
+            if holder_jwk.is_some() {
+                assert!(revealed.header.kb_jwt.is_some());
+            }
+
+            issued.header.disclosures = Some(disclosures);
+            revealed.header.kb_jwt = None;
+            assert_eq!(revealed, issued);
+        }
     }
 
     // Verify presentation
     let _verified = SDJWTVerifier::new(
+        signature_verifier(),
         presentation.clone(),
-        Box::new(|_, _| {
-            let public_issuer_bytes = ISSUER_PUBLIC_KEY.as_bytes();
-            DecodingKey::from_ec_pem(public_issuer_bytes).unwrap()
-        }),
         aud,
         nonce,
         format,
     )
-        .unwrap();
+    .unwrap();
 }
