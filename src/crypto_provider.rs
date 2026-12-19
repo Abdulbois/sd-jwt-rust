@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::error::{Error, Result};
-use crate::utils::{base64url_decode, base64url_encode};
+use crate::utils::{base64url_decode, base64url_encode, MaybeSend, MaybeSync};
 use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey};
 use serde::Serialize;
@@ -48,6 +48,16 @@ pub struct SDJWTKeyRequest {
     /// [SDJWTSignatureRole::KeyBindingJwt] the Holder's key from the verified
     /// Issuer payload's `cnf`.
     pub jwk: Option<String>,
+    /// `jku` (JWK Set URL) from the protected header.
+    pub jku: Option<String>,
+    /// `x5u` (X.509 URL) from the protected header.
+    pub x5u: Option<String>,
+    /// `x5t` (X.509 certificate SHA-1 thumbprint, base64url) from the
+    /// protected header.
+    pub x5t: Option<String>,
+    /// `x5t#S256` (X.509 certificate SHA-256 thumbprint, base64url) from the
+    /// protected header.
+    pub x5t_s256: Option<String>,
 }
 
 /// Signs JWSs with one key, so key storage and crypto can live outside the
@@ -58,7 +68,7 @@ pub struct SDJWTKeyRequest {
 ///
 /// An Issuer signs with one signer per signature (see [crate::SDJWTIssuer::add_signature]);
 /// a Holder signs Key Binding JWTs with its own signer.
-pub trait SDJWTSigner: Send + Sync {
+pub trait SDJWTSigner: MaybeSend + MaybeSync {
     /// Header parameters the library writes to the protected header of every
     /// JWS this signer signs: the `alg` of [Self::sign] and the parameters
     /// identifying its key.
@@ -80,6 +90,14 @@ pub struct SDJWTSignerHeader {
     pub x5c: Option<Vec<Vec<u8>>>,
     /// Public key of the signing key.
     pub jwk: Option<Jwk>,
+    /// `jku`: URL of a JWK Set containing the signing key.
+    pub jku: Option<String>,
+    /// `x5u`: URL of the signing key's X.509 certificate or chain.
+    pub x5u: Option<String>,
+    /// `x5t`: base64url SHA-1 thumbprint of the signing key's certificate.
+    pub x5t: Option<String>,
+    /// `x5t#S256`: base64url SHA-256 thumbprint of the signing key's certificate.
+    pub x5t_s256: Option<String>,
 }
 
 impl SDJWTSignerHeader {
@@ -90,6 +108,10 @@ impl SDJWTSignerHeader {
             kid: None,
             x5c: None,
             jwk: None,
+            jku: None,
+            x5u: None,
+            x5t: None,
+            x5t_s256: None,
         }
     }
 
@@ -110,13 +132,38 @@ impl SDJWTSignerHeader {
         self.jwk = Some(jwk);
         self
     }
+
+    /// Point to a JWK Set containing the key (`jku`).
+    pub fn with_jku(mut self, jku: &str) -> Self {
+        self.jku = Some(jku.to_owned());
+        self
+    }
+
+    /// Point to the key's X.509 certificate or chain (`x5u`).
+    pub fn with_x5u(mut self, x5u: &str) -> Self {
+        self.x5u = Some(x5u.to_owned());
+        self
+    }
+
+    /// Identify the key by its certificate's base64url SHA-1 thumbprint (`x5t`).
+    pub fn with_x5t(mut self, x5t: &str) -> Self {
+        self.x5t = Some(x5t.to_owned());
+        self
+    }
+
+    /// Identify the key by its certificate's base64url SHA-256 thumbprint
+    /// (`x5t#S256`).
+    pub fn with_x5t_s256(mut self, x5t_s256: &str) -> Self {
+        self.x5t_s256 = Some(x5t_s256.to_owned());
+        self
+    }
 }
 
 /// Verifies JWS signatures, one per call: the Issuer's over the
 /// Issuer-signed JWT and the Holder's over the Key Binding JWT.
 /// `message` is the raw JWS signing input; `signature` is raw bytes.
 /// Key selection and trust are the implementation's responsibility, see [SDJWTKeyRequest].
-pub trait SDJWTSignatureVerifier: Send + Sync {
+pub trait SDJWTSignatureVerifier: MaybeSend + MaybeSync {
     /// JWS `alg` values accepted when verifying a `role` signature — the
     /// RFC 8725 §3.1 algorithm allowlist.
     /// JWT whose header `alg` is not in this list is rejected.
@@ -181,6 +228,30 @@ impl SDJWTSignerBuiltin {
     /// Write `jwk` to the protected header of every JWS this signer signs.
     pub fn with_jwk(mut self, jwk: Jwk) -> Self {
         self.header = self.header.with_jwk(jwk);
+        self
+    }
+
+    /// Write `jku` to the protected header of every JWS this signer signs.
+    pub fn with_jku(mut self, jku: &str) -> Self {
+        self.header = self.header.with_jku(jku);
+        self
+    }
+
+    /// Write `x5u` to the protected header of every JWS this signer signs.
+    pub fn with_x5u(mut self, x5u: &str) -> Self {
+        self.header = self.header.with_x5u(x5u);
+        self
+    }
+
+    /// Write `x5t` to the protected header of every JWS this signer signs.
+    pub fn with_x5t(mut self, x5t: &str) -> Self {
+        self.header = self.header.with_x5t(x5t);
+        self
+    }
+
+    /// Write `x5t#S256` to the protected header of every JWS this signer signs.
+    pub fn with_x5t_s256(mut self, x5t_s256: &str) -> Self {
+        self.header = self.header.with_x5t_s256(x5t_s256);
         self
     }
 }
@@ -458,6 +529,20 @@ mod tests {
     const PRIVATE_ISSUER_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgUr2bNKuBPOrAaxsR\nnbSH6hIhmNTxSGXshDSUD1a1y7ihRANCAARvbx3gzBkyPDz7TQIbjF+ef1IsxUwz\nX1KWpmlVv+421F7+c1sLqGk4HUuoVeN8iOoAcE547pJhUEJyf5Asc6pP\n-----END PRIVATE KEY-----\n";
     const PUBLIC_ISSUER_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEb28d4MwZMjw8+00CG4xfnn9SLMVM\nM19SlqZpVb/uNtRe/nNbC6hpOB1LqFXjfIjqAHBOeO6SYVBCcn+QLHOqTw==\n-----END PUBLIC KEY-----\n";
 
+    /// These stay `Send + Sync` on native targets.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[test]
+    fn crypto_traits_are_send_and_sync_on_native() {
+        fn assert_send_sync<T: ?Sized + Send + Sync>() {}
+        assert_send_sync::<dyn SDJWTSigner>();
+        assert_send_sync::<dyn SDJWTSignatureVerifier>();
+        assert_send_sync::<Box<dyn SDJWTSigner>>();
+        assert_send_sync::<Box<dyn SDJWTSignatureVerifier>>();
+        assert_send_sync::<crate::SDJWTIssuer>();
+        assert_send_sync::<crate::SDJWTHolder>();
+        assert_send_sync::<crate::SDJWTVerifier>();
+    }
+
     fn request(alg: &str) -> SDJWTKeyRequest {
         SDJWTKeyRequest {
             role: SDJWTSignatureRole::IssuerJwt,
@@ -466,6 +551,10 @@ mod tests {
             alg: alg.to_owned(),
             x5c: None,
             jwk: None,
+            jku: None,
+            x5u: None,
+            x5t: None,
+            x5t_s256: None,
         }
     }
 
